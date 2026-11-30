@@ -25,10 +25,14 @@ from one_dragon.utils.log_utils import log
 
 from .andon import (
     STATE_ALARM,
+    STATE_IDLE,
+    STATE_RUNNING,
+    STATE_WARN,
     AndonEngine,
 )
 from .panel_render import (
     SCALE_STEP,
+    FairyPose,
     clamp_scale,
     panel_size,
     render_panel,
@@ -45,6 +49,12 @@ BG = '#14161a'
 BLINK_MS = 450
 STYLE_FAIRY = 'fairy'
 STYLE_CLASSIC = 'classic'
+
+# 帧间隔（毫秒）。形象现在是持续动着的（呼吸 1.44s / 涟漪 4s / 睫毛 15s），
+# 帧太疏就会一格一格地跳，所以整体压到 8~11fps；眨眼/花屏再用 BUSY_MS 提一下。
+FRAME_MS = {STATE_IDLE: 120, STATE_RUNNING: 110, STATE_WARN: 110, STATE_ALARM: 90}
+BUSY_MS = 33              # 眨眼/花屏期间：约 30fps，足够看清 0.24 秒的开合
+SAMPLE_SEC = 0.8          # 信号采样周期：绘制比采样快，别每帧都去读文件
 
 
 class AndonWindow:
@@ -77,6 +87,10 @@ class AndonWindow:
         self._img_id: int | None = None
         self._last_key = None
         self._last_state = None
+        self._snap = None
+        self._snap_at = 0.0
+        self._pose = FairyPose()
+        self._busy = False
 
         self._dragging = False
         self._drag_moved = False
@@ -291,23 +305,26 @@ class AndonWindow:
 
     def _tick(self) -> None:
         self._refresh()
-        self._root.after(500 if self._last_state == STATE_ALARM else 1000, self._tick)
+        delay = BUSY_MS if self._busy else FRAME_MS.get(self._last_state, 250)
+        self._root.after(delay, self._tick)
 
     def _refresh(self) -> None:
-        try:
-            snap = self._engine.sample()
-        except Exception:
-            log.error('运行指示器采样异常', exc_info=True)
-            snap = None
+        now = time.time()
+        if self._snap is None or now - self._snap_at >= SAMPLE_SEC:
+            try:
+                self._snap = self._engine.sample()
+            except Exception:
+                log.error('运行指示器采样异常', exc_info=True)
+            self._snap_at = now
+            if self._engine.pop_beep():
+                self._beep()
 
+        snap = self._snap
         if snap is not None:
             if snap.state != self._last_state:
                 log.info('运行指示器状态: %s / %s', snap.state, snap.title)
                 self._last_state = snap.state
             self._paint(snap)
-
-        if self._engine.pop_beep():
-            self._beep()
 
     def _paint(self, snap) -> None:
         blinking = snap.state == STATE_ALARM and not snap.acked
@@ -316,9 +333,19 @@ class AndonWindow:
         if blinking:
             blink_on = (int(time.time() * 1000) // BLINK_MS) % 2 == 0
 
+        # 动作姿态：呼吸 / 睫毛自转 / 涟漪 / 眨眼 / 花屏都由 FairyPose 按时间算
+        now = time.time()
+        pose = self._pose.pose(now, snap.state)
+        self._busy = pose['busy']
+
         muted = bool(getattr(self._engine, 'muted', False))
-        key = (self._scale, self._style, snap.state, snap.title, snap.app_name,
-               snap.elapsed_text, snap.detail, snap.stats_text, blink_on, muted)
+        key = (
+            self._scale, self._style, snap.state, snap.title, snap.app_name,
+            snap.elapsed_text, snap.detail, snap.stats_text, blink_on, muted,
+            int(pose['phase'] * 24), int(pose['pulse'] * 16),
+            int(pose['lid'] * 20), pose['brow'], int(pose['rot_deg'] * 2),
+            int(pose['glitch'] * 12),
+        )
         if key == self._last_key:
             return
         self._last_key = key
@@ -329,6 +356,8 @@ class AndonWindow:
                 title=snap.title, app_name=snap.app_name,
                 elapsed=snap.elapsed_text, detail=snap.detail,
                 stats=snap.stats_text, blink_on=blink_on, muted=muted,
+                phase=pose['phase'], lid=pose['lid'], brow=pose['brow'],
+                pulse=pose['pulse'], rot_deg=pose['rot_deg'], glitch=pose['glitch'],
             )
             self._photo = ImageTk.PhotoImage(img)
         except Exception:
