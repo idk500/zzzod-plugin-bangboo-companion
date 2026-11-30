@@ -169,6 +169,8 @@ HILITE_HALO_R = 0.238
 PULSE_R = 0.765          # 涟漪基准半径（原版 52/68）
 
 BREATH_SEC = 1.44        # 呼吸一个往返（原版 .72s 交替）
+DOZE_SEC = 5.5           # 待机打盹：闭→半睁一个来回
+SNOW_BURST = 1.30        # 异常雪花：每隔这么久来一次强雪花
 ROT_SEC = 15.0           # 睫毛环转一圈
 PULSE_SEC = 4.0          # 涟漪一轮
 
@@ -199,11 +201,33 @@ def _blend(c1, c2, k: float) -> tuple:
     return tuple(int(round(a + (b - a) * k)) for a, b in zip(c1, c2))
 
 
-def _glow_rgb(state: str) -> tuple[int, int, int]:
-    """状态色提亮一档：按最大分量等比放大，保住色相（红色别变成粉紫）。"""
-    S = STATE_COLORS.get(state, STATE_COLORS[STATE_IDLE])
-    k_lift = min(1.45, 255.0 / max(1, max(S)))
-    return tuple(min(255, int(round(v * k_lift))) for v in S)
+# 整只眼的配色板：待机保留原版蓝，其余状态整体换色。
+# 红混蓝会变粉紫，每个状态直接给一套调好的颜色，色相明确、暗部不
+# 发灰。没有列出的状态（运行中）走 STATE_IDLE 那一套。
+_PALETTE = {
+    STATE_IDLE: {                     # 原版蓝：待机打盹 / 运行干活都用它
+        'rim': C_DISC_RIM, 'disc_hi': (52, 68, 214), 'disc_mid': (47, 58, 198),
+        'disc_lo': (43, 52, 180), 'corner': C_CORNER, 'sclera': C_SCLERA,
+        'peri': C_PERI, 'iris': C_IRIS, 'pupil': C_PUPIL, 'ring': C_RING_TINT,
+        'glow': (96, 124, 236),
+    },
+    STATE_WARN: {                     # 琥珀：注意、要你确认
+        'rim': (255, 246, 222), 'disc_hi': (226, 160, 44), 'disc_mid': (196, 132, 32),
+        'disc_lo': (154, 100, 22), 'corner': (98, 62, 16), 'sclera': (248, 240, 226),
+        'peri': (238, 202, 138), 'iris': (200, 134, 30), 'pupil': (92, 58, 14),
+        'ring': (222, 168, 70), 'glow': (255, 176, 32),
+    },
+    STATE_ALARM: {                    # 血红：出事了
+        'rim': (255, 232, 232), 'disc_hi': (208, 52, 62), 'disc_mid': (176, 36, 48),
+        'disc_lo': (132, 26, 36), 'corner': (76, 14, 22), 'sclera': (250, 230, 232),
+        'peri': (232, 152, 158), 'iris': (204, 54, 64), 'pupil': (88, 18, 26),
+        'ring': (226, 120, 126), 'glow': (255, 78, 78),
+    },
+}
+
+
+def _palette(state: str) -> dict:
+    return _PALETTE.get(state, _PALETTE[STATE_IDLE])
 
 
 def _stops_at(stops, t: float):
@@ -253,15 +277,14 @@ def _body_layer(size: int, state: str, dim: bool) -> Image.Image:
     而眼睛又盖住了盘子中央——只看得到外圈，所以做成径向不损失什么。
     """
     T = max(8, int(size))
-    g = _glow_rgb(state)
+    pal = _palette(state)
     k = 0.72 if dim else 1.0
-    # 辉光用**原色**而不是提亮色：提亮后的红色会偏粉、蓝色会发白，
-    # 四态就糊成一片；提亮色只留给蓝盘那一点点掺色。
-    soft = _blend(STATE_COLORS.get(state, STATE_COLORS[STATE_IDLE]), (150, 160, 180), 0.26)
-    hi = _blend((52, 68, 214), g, 0.05)
-    mid = _blend((47, 58, 198), g, 0.05)
-    lo = _blend((43, 52, 180), g, 0.07)
-    rim = _blend(C_DISC_RIM, g, 0.12)
+    # 辉光用色板里的 glow（比盘面亮一档），磁盘本体整套换色
+    soft = _blend(pal['glow'], (150, 160, 180), 0.26)
+    hi = pal['disc_hi']
+    mid = pal['disc_mid']
+    lo = pal['disc_lo']
+    rim = pal['rim']
     raw = [
         (0.000, lo, 255),
         (0.700, lo, 255),
@@ -290,7 +313,7 @@ def _streak_layer(size: int, state: str) -> Image.Image:
     亮度按 |dy|² 衰减，只在蓝盘外那一圈露出来，读作横向光晕。
     """
     T = max(8, int(size))
-    g = _blend(_glow_rgb(state), (200, 240, 255), 0.45)
+    g = _blend(_palette(state)['glow'], (200, 240, 255), 0.45)
     c = T / 2.0
     R = OUTER_R * T
     layer = Image.new('RGBA', (T, T), (0, 0, 0, 0))
@@ -315,7 +338,8 @@ def _streak_layer(size: int, state: str) -> Image.Image:
     return layer
 
 
-def _corners_figure(size: int, rot_deg: float = 0.0) -> Image.Image:
+def _corners_figure(size: int, rot_deg: float = 0.0,
+                    color: tuple = C_CORNER) -> Image.Image:
     """暗角（眼睑）：一个圆 ∪ 一个旋转圆角方块的并集，就是原版那两个形状。
 
     原版是 circle(r=51.75) ∪ rect(86x86, rx=2)。方块的四条直边基本被圆盖住，
@@ -348,18 +372,19 @@ def _corners_figure(size: int, rot_deg: float = 0.0) -> Image.Image:
         m = m.resize((T, T), Image.LANCZOS)
     m = m.filter(ImageFilter.GaussianBlur(T * 0.005))
     out = Image.new('RGBA', (T, T), (0, 0, 0, 0))
-    out.paste(Image.new('RGBA', (T, T), C_CORNER + (255,)), (0, 0), m)
+    out.paste(Image.new('RGBA', (T, T), tuple(color) + (255,)), (0, 0), m)
     return out
 
 
-@lru_cache(maxsize=12)
-def _eye_sheet(size: int, phase_key: int) -> Image.Image:
+@lru_cache(maxsize=64)
+def _eye_sheet(size: int, phase_key: int, state: str = STATE_IDLE) -> Image.Image:
     """眼部：瞳仁 / 虹膜 / 白细环 / 淡紫环 / 眼白 / 柔光 + 45° 高光。
 
     四层各按自己的相位缩放（原版 CSS 里 45 / 90 / 180ms 错相），
     所以呼吸相位必须进缓存键，否则就成了整体一起缩放。
     """
     T = max(8, int(size))
+    pal = _palette(state)
     phase = (phase_key % 24) / 24.0
     p_s = _eye_progress(phase, 0.0)
     p_3 = _eye_progress(phase, 45.0)
@@ -376,24 +401,26 @@ def _eye_sheet(size: int, phase_key: int) -> Image.Image:
 
     e = 0.0025
     thin = 0.0015
+    c_pupil, c_iris, c_ring = pal['pupil'], pal['iris'], pal['ring']
+    c_sclera, c_peri = pal['sclera'], pal['peri']
     raw = [
-        (0.000, C_PUPIL, 255),
-        (r_u, C_PUPIL, 255),
-        (r_u + e, C_IRIS, 255),
-        (r_r - thin, C_IRIS, 255),
-        (r_r, C_RING_TINT, 255),     # 瞳仁外那道极细白描线（别做纯白，会变成一圈亮环）
-        (r_r + thin, C_IRIS, 255),
-        (r_i, C_IRIS, 255),
-        (r_i + thin, C_SCLERA, 255), # 白细环：只有半像素宽
-        (r_w, C_SCLERA, 255),
-        (r_w + e, C_PERI, 255),      # 淡紫蓝环
-        (r_p, C_PERI, 255),
-        (r_p + e, C_SCLERA, 255),    # 眼白
-        (r_s, C_SCLERA, 255),
-        (r_s + e, C_SCLERA, 62),     # 眼白外的柔光
-        (r_s + (r_h - r_s) * 0.34, C_SCLERA, 32),
-        (r_s + (r_h - r_s) * 0.66, C_SCLERA, 11),
-        (r_h, C_SCLERA, 0),
+        (0.000, c_pupil, 255),
+        (r_u, c_pupil, 255),
+        (r_u + e, c_iris, 255),
+        (r_r - thin, c_iris, 255),
+        (r_r, c_ring, 255),           # 瞳仁外那道极细描线（别做纯白，会变成一圈亮环）
+        (r_r + thin, c_iris, 255),
+        (r_i, c_iris, 255),
+        (r_i + thin, c_sclera, 255),  # 白细环：只有半像素宽
+        (r_w, c_sclera, 255),
+        (r_w + e, c_peri, 255),       # 淡紫蓝环
+        (r_p, c_peri, 255),
+        (r_p + e, c_sclera, 255),     # 眼白
+        (r_s, c_sclera, 255),
+        (r_s + e, c_sclera, 62),      # 眼白外的柔光
+        (r_s + (r_h - r_s) * 0.34, c_sclera, 32),
+        (r_s + (r_h - r_s) * 0.66, c_sclera, 11),
+        (r_h, c_sclera, 0),
     ]
     sheet = _flat_stack(T, [(_rt(f), c, a) for f, c, a in raw], n=200)
 
@@ -420,8 +447,8 @@ def _eye_sheet(size: int, phase_key: int) -> Image.Image:
     return sheet
 
 
-@lru_cache(maxsize=48)
-def _lid_mask(size: int, lid_key: int, brow_key: int) -> Image.Image:
+@lru_cache(maxsize=96)
+def _lid_mask(size: int, lid_key: int, brow_key: int, kind: int = 0) -> Image.Image:
     """上眼睑裁切曲线：近乎平的一条线，中间微微下凸。
 
     brow_key = 0 时是「往下压」（眨眼 / 专注半闭）；非 0 时是「往上拱」（压眉）。
@@ -436,17 +463,42 @@ def _lid_mask(size: int, lid_key: int, brow_key: int) -> Image.Image:
     """
     T = max(8, int(size))
     lid = max(0.0, min(1.0, lid_key / 1000.0))
-    if lid <= 0.001 and brow_key == 0:
+    if lid <= 0.001 and brow_key == 0 and kind == 0:
         return Image.new('L', (T, T), 255)
     u = T / 160.0
-    if brow_key == 0:
-        y0, sag = 14.0 + 132.0 * lid, 6.0      # 中线下凸 6 单位（原版 5）
+    if kind == 2:
+        # 愤怒 / 痛苦：上下眼睑一起挤，眼白压成一条上扬的缝。
+        # 原版没有下眼睑，这里为了表情单独加一条——只压上面的话眼睛还是圆的，
+        # 读不出「生气」。
+        yt0 = 34.0 + 58.0 * lid
+        yt_gain = 18.0 + 14.0 * lid
+        yb0 = 92.0 - 4.0 * (1.0 - lid)
+        yb_gain = 12.0
+        top, bot = [], []
+        for i in range(41):
+            x = 20.0 + 120.0 * i / 40.0
+            t = min(1.0, abs(x - 80.0) / 46.0)
+            yt = yt0 + yt_gain * t * t
+            yb = max(yb0 + yb_gain * t * t, yt + 3.0)
+            top.append((x * u, yt * u))
+            bot.append((x * u, yb * u))
+        m = Image.new('L', (T, T), 0)
+        ImageDraw.Draw(m).polygon(top + bot[::-1], fill=255)
+        return m.filter(ImageFilter.GaussianBlur(max(0.3, T * 0.0018)))
+    if brow_key:
+        # 担心 / 皱眉：中间保持、两侧下垂（sag 为正 = 两侧压得更多）。
+        # 原版 comforting 用的是 Q80 30 的上拱弧，但那条弧按眼白宽度折算后
+        # 只在中间抬起、两侧几乎不动，实机比例下根本看不出表情，所以反过来做。
+        y0, sag = (46.0 + brow_key * 0.5) + 132.0 * lid, 18.0
     else:
-        y0, sag = 50.0 + brow_key * 0.5, -18.0  # 压眉：中间抬高、两侧压低（原版 Q80 30 的弧）
+        y0, sag = 14.0 + 132.0 * lid, 6.0       # 中线下凸 6 单位（原版 5）
+    # 抛物线按**眼白半径**铺开（不是整个 160 画框）：否则 sag 只在画框两端才吃满，
+    # 落在眼白里的那一段几乎看不出弧度，表情就白做了。
     pts = []
     for i in range(41):
         x = 20.0 + 120.0 * i / 40.0
-        y = y0 + sag * (1.0 - ((x - 80.0) / 80.0) ** 2)
+        t = min(1.0, abs(x - 80.0) / 46.0)
+        y = y0 + sag * (1.0 - t * t)
         pts.append((x * u, y * u))
     m = Image.new('L', (T, T), 0)
     ImageDraw.Draw(m).polygon(pts + [(140 * u, T), (20 * u, T)], fill=255)
@@ -502,7 +554,7 @@ def _pulse_layer(size: int, state: str, q: float) -> Image.Image | None:
     qc = min(1.0, (q % 1.0) / 0.27)
     f0 = 0.96 + 0.44 * qc
     s = f0 / PULSE_R
-    col = _blend(_glow_rgb(state), (244, 253, 255), 0.55)
+    col = _blend(_palette(state)['glow'], (244, 253, 255), 0.55)
     pairs = ((13.0, .05), (10.4, .06), (7.8, .08), (5.2, .10), (2.9, .09))
     span = (6.5 / 68.0) * s
     stops = [(0.0, col, 0)]
@@ -516,6 +568,40 @@ def _pulse_layer(size: int, state: str, q: float) -> Image.Image | None:
         stops.append((_rt(f), col, int(round(255 * (1.0 - keep) * min(1.0, env * 1.30)))))
     stops.append((1.0, col, 0))
     return _flat_stack(T, stops, n=120)
+
+
+@lru_cache(maxsize=8)
+def _snow_tiles(size: int) -> tuple:
+    """四张预生成的雪花噪点（白噪点做 alpha），按帧轮换就成了闪烁。
+
+    噪点按 T/3 生成再 NEAREST 放大：块状更像素化，更像「信号丢失」，
+    也比逐像素生成快得多。
+    """
+    T = max(8, int(size))
+    h = max(18, T // 2)
+    tiles = []
+    for k in range(4):
+        noise = Image.effect_noise((h, h), 120).resize((T, T), Image.NEAREST)
+        # 128 是直流分量：掐掉一半以下、剩下的拉开对比，雪花才是稀疏亮点
+        alpha = noise.point(lambda v: 0 if v < 132 else min(255, int((v - 132) * 7)))
+        tile = Image.new('RGBA', (T, T), (255, 255, 255, 255))
+        tile.putalpha(alpha)
+        tiles.append(tile)
+        del k
+    return tuple(tiles)
+
+
+def _snow_layer(size: int, tick: int, strength: float) -> Image.Image | None:
+    """雪花：强度越大越白、越糊；tick 每帧变一次，噪点就跳一格。"""
+    if strength <= 0.01:
+        return None
+    T = max(8, int(size))
+    tile = _snow_tiles(T)[int(tick) % 4]
+    if strength >= 0.995:
+        return tile
+    out = tile.copy()
+    out.putalpha(tile.getchannel('A').point(lambda v: int(v * strength)))
+    return out
 
 
 def _glitch_layer(layer: Image.Image, progress: float) -> Image.Image:
@@ -544,39 +630,45 @@ def _draw_fairy(img: Image.Image, d: ImageDraw.ImageDraw, box, state: str,
                 blink_on: bool, us: float, phase: float = 0.0,
                 eye_open: float = 1.0, pupil: tuple = (0.0, 0.0),
                 rot_deg: float = 0.0, glitch: float = 0.0,
-                pulse: float = 1.0, lid: float = 0.0, brow: int = 0) -> None:
+                pulse: float = 1.0, lid: float = 0.0, brow: int = 0,
+                exp: int = 0, shake: tuple = (0.0, 0.0),
+                snow: float = 0.0, tick: int = 0) -> None:
     """把 Fairy 压到面板上：涟漪 → 横光 → 蓝盘 → 暗角 → 眼 → 扫描线 → 花屏。
 
     phase   呼吸相位 0~1（决定四层眼白的缩放）
     rot_deg 睫毛环角度（0~360）
     pulse   涟漪相位 0~1（默认 1 = 已过可见窗口，不画）
-    lid     眼睑下压 0~1（0 全开；running 常态 0.8~1.0；眨眼瞬间 1）
+    lid     眼睑下压 0~1（0 全开；running 常态 0.2 左右；眨眼瞬间 1）
     brow    压眉偏移，单位 0.5 个 viewBox 像素，0 表示不压
+    exp     表情：0 = 平，1 = 担心（压眉），2 = 愤怒（上下睑挤成缝）
+    shake   整体抖动偏移，单位是形象区边长的比例（alarm 用来发抖）
+    snow    雪花强度 0~1（alarm 用来模拟信号丢失），tick 决定噪点换哪一张
     """
     x0, y0, size = box
     T = max(8, int(round(size)))
     ox, oy = int(round(x0)), int(round(y0))
 
     lid = max(lid, 1.0 - max(0.0, min(1.0, eye_open)))
+    pal = _palette(state)
 
     rings = _pulse_layer(T, state, pulse)
     if rings is not None:
         img.alpha_composite(rings, (ox, oy))
     img.alpha_composite(_streak_layer(T, state), (ox, oy))
 
-    # 主体画在自己的画布上：花屏要连蓝盘带暗角一起错位，只切眼会像贴纸
+    # 主体画在自己的画布上：花屏要连圆盘带暗角一起错位，只切眼会像贴纸
     fig = Image.new('RGBA', (T, T), (0, 0, 0, 0))
     fig.alpha_composite(_body_layer(T, state, state == STATE_ALARM and not blink_on))
 
     # 暗角（四瓣眼睑），旋转靠改相位，不重采样
-    fig.alpha_composite(_corners_figure(T, rot_deg))
+    fig.alpha_composite(_corners_figure(T, rot_deg, pal['corner']))
 
     # 眼：瞳仁 / 虹膜 / 白细环 / 淡紫环 / 眼白 + 高光
-    sheet = _eye_sheet(T, int(round(phase * 24))).copy()
+    sheet = _eye_sheet(T, int(round(phase * 24)), state).copy()
     dx = int(round(pupil[0] * 0.020 * T))
     dy = int(round(pupil[1] * 0.020 * T))
-    if lid > 0.01 or brow:
-        m = _lid_mask(T, int(round(lid * 1000)), int(brow))
+    if lid > 0.01 or brow or exp:
+        m = _lid_mask(T, int(round(lid * 1000)), int(brow), int(exp))
         sheet.putalpha(ImageChops.multiply(sheet.getchannel('A'), m))
     if dx or dy:
         moved = Image.new('RGBA', (T, T), (0, 0, 0, 0))
@@ -589,7 +681,17 @@ def _draw_fairy(img: Image.Image, d: ImageDraw.ImageDraw, box, state: str,
 
     if glitch > 0.01:
         fig = _glitch_layer(fig, glitch)
-    img.alpha_composite(fig, (ox, oy))
+
+    flakes = _snow_layer(T, tick, snow)
+    if flakes is not None:
+        # 乘上图自身的 alpha：雪花只在圆盘/辉光上闪，方框角落不会脏
+        flakes.putalpha(ImageChops.multiply(flakes.getchannel('A'),
+                                            fig.getchannel('A')))
+        fig.alpha_composite(flakes)
+
+    sx = int(round(shake[0] * T))
+    sy = int(round(shake[1] * T))
+    img.alpha_composite(fig, (ox + sx, oy + sy) if (sx or sy) else (ox, oy))
 
 
 # ---------------- 动作：呼吸 / 自转 / 涟漪 / 眨眼 / 花屏 ----------------
@@ -706,13 +808,34 @@ class FairyPose:
                 p = max(0.0, min(1.0, (now - self._blink_t) / self.BLINK_DUR))
                 lid = math.sin(math.pi * p) ** 0.8
 
-        # ---- 状态眼睑 ----
+        # ---- 状态表情 ----
         brow = 0
+        exp = 0
+        shake = (0.0, 0.0)
+        snow = 0.0
+        tear = 0.0
         b = _eye_progress(breath)
-        if state == STATE_RUNNING:
-            lid = max(lid, 0.16 + 0.10 * b)        # thinking：半闭且轻轻脉动
+        if state == STATE_IDLE:
+            # 打盹：闭眼 → 半睁，慢慢来回；停在下限的时间更久（眯着打瞌睡）
+            z = (0.5 - 0.5 * math.cos(2.0 * math.pi * (t % DOZE_SEC) / DOZE_SEC)) ** 1.6
+            lid = max(lid, 0.50 + 0.38 * z)
         elif state == STATE_WARN:
-            brow = int(round(-16 + 32 * b))         # comforting：压眉 ±8
+            exp = 1                                 # 担心：眉头来回皱（-2~+16）
+            brow = int(round(-2 + 18 * b))
+        elif state == STATE_ALARM:
+            exp = 2                                 # 愤怒：上下眼睑挤成一条缝
+            lid = max(lid, 0.34 + 0.08 * b)
+            amp = 0.0040 + 0.0030 * (1.0 - b)
+            shake = (amp * math.sin(now * 21.4),
+                     amp * math.sin(now * 33.1 + 1.1))
+            # 雪花：底噪 + 每 1.3 秒一次强雪花（信号丢失）
+            ph = (now % SNOW_BURST) / SNOW_BURST
+            burst = 0.0
+            if ph < 0.13:
+                burst = 0.58 * (1.0 - abs(ph / 0.13 - 0.5) * 2.0)
+            snow = min(0.80, 0.05 + 0.04 * abs(math.sin(now * 17.0)) + burst)
+            if burst > 0.25:
+                tear = burst * 0.75                  # 强雪花时整块画面撕一下
 
         # ---- 花屏：0.24 秒 ----
         glitch = 0.0
@@ -727,6 +850,8 @@ class FairyPose:
                                                          self.GLITCH_GAP[1] * k)
             else:
                 glitch = 0.35 + 0.65 * math.sin(math.pi * min(1.0, q * 1.05))
+        if tear > 0.01:
+            glitch = max(glitch, tear)
 
         return {
             'phase': breath,
@@ -734,6 +859,9 @@ class FairyPose:
             'pulse': pulse,
             'lid': lid,
             'brow': brow,
+            'exp': exp,
+            'shake': shake,
+            'snow': snow,
             'glitch': glitch,
             'eye_open': 1.0 - lid,
             'pupil': (0.0, 0.0),
@@ -789,7 +917,9 @@ def render_panel(*, scale: float = 1.0, style: str = 'fairy', state: str = STATE
                  muted: bool = False, phase: float = 0.0, eye_open: float = 1.0,
                  pupil: tuple = (0.0, 0.0), rot_deg: float = 0.0,
                  glitch: float = 0.0, pulse: float = 1.0,
-                 lid: float = 0.0, brow: int = 0) -> Image.Image:
+                 lid: float = 0.0, brow: int = 0, exp: int = 0,
+                 shake: tuple = (0.0, 0.0), snow: float = 0.0,
+                 tick: int = 0) -> Image.Image:
     """渲染整块面板，返回面板尺寸的 RGBA 图。
 
     phase   0~1 呼吸相位，驱动四层眼白错相缩放；静态截图传 0 即可。
@@ -799,6 +929,9 @@ def render_panel(*, scale: float = 1.0, style: str = 'fairy', state: str = STATE
     eye_open 与 lid 互补的旧写法，仍支持（lid = 1 - eye_open）。
     brow    压眉偏移，单位 0.5 个 viewBox 像素，0 表示不压。
     glitch  0~1 花屏强度，0 表示不花。
+    exp     表情：0 平 / 1 担心 / 2 愤怒（上下睑挤成缝）。
+    shake   整体抖动偏移（形象区边长的比例），alarm 用来发抖。
+    snow    雪花强度 0~1，模拟信号丢失；tick 是噪点轮换计数。
     """
     s = clamp_scale(scale)
     W, H = panel_size(s)
@@ -822,7 +955,8 @@ def render_panel(*, scale: float = 1.0, style: str = 'fairy', state: str = STATE
     else:
         _draw_fairy(img, d, box, state, blink_on, u, phase,
                     eye_open=eye_open, pupil=pupil, rot_deg=rot_deg, glitch=glitch,
-                    pulse=pulse, lid=lid, brow=brow)
+                    pulse=pulse, lid=lid, brow=brow, exp=exp, shake=shake,
+                    snow=snow, tick=tick)
 
     cx = w / 2
     base = STATE_COLORS.get(state, STATE_COLORS[STATE_IDLE])

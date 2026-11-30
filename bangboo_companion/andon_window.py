@@ -343,8 +343,11 @@ class AndonWindow:
             self._scale, self._style, snap.state, snap.title, snap.app_name,
             snap.elapsed_text, snap.detail, snap.stats_text, blink_on, muted,
             int(pose['phase'] * 24), int(pose['pulse'] * 16),
-            int(pose['lid'] * 20), pose['brow'], int(pose['rot_deg'] * 2),
-            int(pose['glitch'] * 12),
+            int(pose['lid'] * 20), pose['brow'], pose['exp'],
+            int(pose['rot_deg'] * 2), int(pose['glitch'] * 12),
+            # 抖动幅度很小，量化到 1/400 才不会被四舍五入抹平
+            int(pose['shake'][0] * 400), int(pose['shake'][1] * 400),
+            int(pose['snow'] * 20), int(now * 13),
         )
         if key == self._last_key:
             return
@@ -358,6 +361,8 @@ class AndonWindow:
                 stats=snap.stats_text, blink_on=blink_on, muted=muted,
                 phase=pose['phase'], lid=pose['lid'], brow=pose['brow'],
                 pulse=pose['pulse'], rot_deg=pose['rot_deg'], glitch=pose['glitch'],
+                exp=pose['exp'], shake=pose['shake'],
+                snow=pose['snow'], tick=int(now * 13),
             )
             self._photo = ImageTk.PhotoImage(img)
         except Exception:
