@@ -170,6 +170,9 @@ PULSE_R = 0.765          # 涟漪基准半径（原版 52/68）
 
 BREATH_SEC = 1.44        # 呼吸一个往返（原版 .72s 交替）
 DOZE_SEC = 5.5           # 待机打盹：闭→半睁一个来回
+DOZE_ROUNDS = 1.5        # 打盹几轮后睡沉（1.5 轮正好停在「闭到底」那一刻）
+SLEEP_FADE = 2.6         # 最后一点力气用完，眼睑慢慢沉到底用多久
+SLEEP_LID = 0.94         # 睡着的眼睑下压（不闭死，留一条细缝才看得出还活着）
 SNOW_BURST = 1.30        # 异常雪花：每隔这么久来一次强雪花
 ROT_SEC = 15.0           # 睫毛环转一圈
 PULSE_SEC = 4.0          # 涟漪一轮
@@ -505,6 +508,42 @@ def _lid_mask(size: int, lid_key: int, brow_key: int, kind: int = 0) -> Image.Im
     return m.filter(ImageFilter.GaussianBlur(max(0.3, T * 0.0018)))
 
 
+@lru_cache(maxsize=32)
+def _lid_seam(size: int, lid_key: int, state: str = STATE_IDLE) -> Image.Image:
+    """闭眼缝：上下眼睑合上时那道浅浅的接缝线。
+
+    眼睑压到 0.78 以后眼白就被裁光了，画面只剩蓝盘和四瓣暗角——看不出
+    「眼睛闭着」，倒像盘面空了一块。所以补一条沿眼中心的浅弧（就是动漫
+    里画闭眼的那一笔），随下压量淡入、变长、略微下沉。
+    """
+    T = max(8, int(size))
+    u = T / 160.0
+    lid = max(0.0, min(1.0, lid_key / 1000.0))
+    # 眼白在 lid≈0.845 就被完全裁掉了（y0 = 14+132·lid 超过眼白下沿 126）。
+    # 缝必须等到那之后才淡入，否则会出现「残余月牙 + 中间一道缝」两条弧并存。
+    k = (lid - 0.845) / 0.10
+    if k <= 0.002:
+        return Image.new('RGBA', (T, T), (0, 0, 0, 0))
+    k = min(1.0, k)
+    pal = _palette(state)
+    half = 39.0 * (0.50 + 0.50 * k)     # 越闭越长：眼睑从中间往两边合拢
+    y = 78.0 + 7.0 * k                  # 闭到底时缝略微下沉
+    sag = 4.2 * k
+    wmax = 1.85 * k                     # 中间最粗、两端收尖（梭形，才像眼睑不像划线）
+    col = _blend(pal['corner'], pal['sclera'], 0.60)
+    top, bot = [], []
+    n = 36
+    for i in range(n + 1):
+        x = -half + 2.0 * half * i / n
+        yc = y + sag * (x / half) ** 2
+        w = wmax * math.sqrt(max(0.0, 1.0 - (x / half) ** 2))
+        top.append(((80.0 + x) * u, (yc - w) * u))
+        bot.append(((80.0 + x) * u, (yc + w) * u))
+    img = Image.new('RGBA', (T, T), (0, 0, 0, 0))
+    ImageDraw.Draw(img).polygon(top + bot[::-1], fill=tuple(col) + (255,))
+    return img.filter(ImageFilter.GaussianBlur(max(0.35, T * 0.0016)))
+
+
 @lru_cache(maxsize=6)
 def _scan_layer(size: int) -> Image.Image:
     """CRT 扫描线：4 单位一格、1 单位一条，压在整只眼上做质感。"""
@@ -676,6 +715,10 @@ def _draw_fairy(img: Image.Image, d: ImageDraw.ImageDraw, box, state: str,
         sheet = moved
     fig.alpha_composite(sheet)
 
+    # 闭眼缝：眼白被裁光后靠这道浅弧读出「眼睛是闭着的」
+    if lid > 0.62:
+        fig.alpha_composite(_lid_seam(T, int(round(lid * 1000)), state))
+
     # 扫描线压在最上层
     fig.alpha_composite(_scan_layer(T))
 
@@ -748,6 +791,8 @@ class FairyPose:
         self._rnd = random.Random(seed)
         self._t0 = None
         self._state = None
+        self._idle_since = 0.0
+        self._sleep_at = None           # 睡沉那一刻的 (呼吸相位, 睫毛环角度)
         self._blink_at = 0.0
         self._blink_t = -1.0
         self._blink_left = 0
@@ -756,6 +801,8 @@ class FairyPose:
 
     def _reset(self, now, state):
         k = self._GLITCH_K.get(state, 1.0)
+        self._idle_since = now          # 每次进/换状态都重新开始计「打盹了多久」
+        self._sleep_at = None
         self._blink_t = -1.0
         self._blink_left = 0
         self._glitch_t = -1.0
@@ -789,8 +836,30 @@ class FairyPose:
         period = self._PULSE_SEC.get(state, PULSE_SEC)
         pulse = (t % period) / period
 
+        # ---- 待机：先打盹，再睡沉 ----
+        # 睡沉后所有动作冻结（相位停在睡着那一刻），窗口层据此把帧率降到
+        # 1.2 秒一次且不再重绘——待机时几乎不占 CPU，这就是「节能」。
+        doze_t = now - self._idle_since
+        dz = doze_t - DOZE_SEC * DOZE_ROUNDS
+        if state == STATE_IDLE and dz >= SLEEP_FADE:
+            # 相位也一起冻结在睡着那一刻：只冻结 lid 是不够的——breath 和 rot
+            # 仍在随时间走，窗口层的 key 就会每帧都判成「变了」而重绘，
+            # 节能等于白做。
+            if self._sleep_at is None:
+                self._sleep_at = (breath, rot)
+            ph, rt = self._sleep_at
+            return {
+                'phase': ph, 'rot_deg': rt, 'pulse': 1.0,
+                'lid': SLEEP_LID, 'brow': 0, 'exp': 0,
+                'shake': (0.0, 0.0), 'snow': 0.0, 'glitch': 0.0,
+                'eye_open': 1.0 - SLEEP_LID, 'pupil': (0.0, 0.0),
+                'busy': False, 'sleep': True,
+            }
+
         # ---- 眨眼：0→1→0，闭得比睁得快 ----
-        if self._blink_t < 0 and now >= self._blink_at:
+        # 打盹结束后的「沉下去」阶段不再眨眼：那时眼睛已经眯到 0.88 以上，
+        # 眨一下会瞬间闭合又弹回，看着像抽搐。
+        if dz <= 0.0 and self._blink_t < 0 and now >= self._blink_at:
             self._blink_t = now
             self._blink_left = 1 + (1 if self._rnd.random() < self.BLINK_STREAK_P else 0)
         lid = 0.0
@@ -817,8 +886,15 @@ class FairyPose:
         b = _eye_progress(breath)
         if state == STATE_IDLE:
             # 打盹：闭眼 → 半睁，慢慢来回；停在下限的时间更久（眯着打瞌睡）
-            z = (0.5 - 0.5 * math.cos(2.0 * math.pi * (t % DOZE_SEC) / DOZE_SEC)) ** 1.6
-            lid = max(lid, 0.50 + 0.38 * z)
+            if dz > 0.0:
+                # 打盹结束正好停在「闭到底」那一刻，之后只用 fade 单调沉到底。
+                # 这里必须冻结打盹相位：若继续跟着 z 走，lid 会 0.88→0.83→0.94
+                # 地来回抖，看着像「闭了又睁」。
+                k = min(1.0, dz / SLEEP_FADE)
+                lid = max(lid, 0.88 * (1.0 - k) + SLEEP_LID * k)
+            else:
+                z = (0.5 - 0.5 * math.cos(2.0 * math.pi * (doze_t % DOZE_SEC) / DOZE_SEC)) ** 1.6
+                lid = max(lid, 0.50 + 0.38 * z)
         elif state == STATE_WARN:
             exp = 1                                 # 担心：眉头来回皱（-2~+16）
             brow = int(round(-2 + 18 * b))

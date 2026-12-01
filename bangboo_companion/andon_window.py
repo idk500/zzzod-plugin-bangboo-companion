@@ -54,6 +54,10 @@ STYLE_CLASSIC = 'classic'
 # 帧太疏就会一格一格地跳，所以整体压到 8~11fps；眨眼/花屏再用 BUSY_MS 提一下。
 FRAME_MS = {STATE_IDLE: 120, STATE_RUNNING: 110, STATE_WARN: 110, STATE_ALARM: 90}
 BUSY_MS = 33              # 眨眼/花屏期间：约 30fps，足够看清 0.24 秒的开合
+# 待机睡沉之后：姿态已冻结，没有任何东西需要动，1.2 秒醒一次只看状态变没变，
+# 期间 key 不变就不重绘 —— 待机时 CPU 基本为 0（这才是真正的省电）。
+# 1.2 秒也是「点开始」到形象醒来的最坏延迟，再长就显钝了。
+SLEEP_MS = 1200
 SAMPLE_SEC = 0.8          # 信号采样周期：绘制比采样快，别每帧都去读文件
 
 
@@ -91,6 +95,7 @@ class AndonWindow:
         self._snap_at = 0.0
         self._pose = FairyPose()
         self._busy = False
+        self._asleep = False
 
         self._dragging = False
         self._drag_moved = False
@@ -305,8 +310,13 @@ class AndonWindow:
 
     def _tick(self) -> None:
         self._refresh()
-        delay = BUSY_MS if self._busy else FRAME_MS.get(self._last_state, 250)
-        self._root.after(delay, self._tick)
+        self._root.after(self._frame_delay(), self._tick)
+
+    def _frame_delay(self) -> int:
+        """下一帧等多久。睡沉时降到 SLEEP_MS，醒来（状态变化）立刻恢复原节奏。"""
+        if self._asleep and self._last_state == STATE_IDLE:
+            return SLEEP_MS
+        return BUSY_MS if self._busy else FRAME_MS.get(self._last_state, 250)
 
     def _refresh(self) -> None:
         now = time.time()
@@ -337,6 +347,10 @@ class AndonWindow:
         now = time.time()
         pose = self._pose.pose(now, snap.state)
         self._busy = pose['busy']
+        self._asleep = bool(pose.get('sleep'))
+        # 雪花 tick 只在真有雪花时才变；否则它会每秒变 13 次，
+        # 让睡沉的画面每帧都被判成「变了」而重新渲染，节能就白做了。
+        tick = int(now * 13) if pose['snow'] > 0.01 else 0
 
         muted = bool(getattr(self._engine, 'muted', False))
         key = (
@@ -347,7 +361,7 @@ class AndonWindow:
             int(pose['rot_deg'] * 2), int(pose['glitch'] * 12),
             # 抖动幅度很小，量化到 1/400 才不会被四舍五入抹平
             int(pose['shake'][0] * 400), int(pose['shake'][1] * 400),
-            int(pose['snow'] * 20), int(now * 13),
+            int(pose['snow'] * 20), tick,
         )
         if key == self._last_key:
             return
@@ -362,7 +376,7 @@ class AndonWindow:
                 phase=pose['phase'], lid=pose['lid'], brow=pose['brow'],
                 pulse=pose['pulse'], rot_deg=pose['rot_deg'], glitch=pose['glitch'],
                 exp=pose['exp'], shake=pose['shake'],
-                snow=pose['snow'], tick=int(now * 13),
+                snow=pose['snow'], tick=tick,
             )
             self._photo = ImageTk.PhotoImage(img)
         except Exception:
